@@ -2,6 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { getClientId, getClaudeCodeVersion, claudeCodeHeaders, name, inject, escapeHtml, CLAUDE_SCOPE, apply, toDshModel, sameModels } from '../lib/index.js'
@@ -170,4 +171,152 @@ test('unchanged model list is written to settings only once, without touching pr
   assert.strictEqual(updates.length, 1)
   assert.deepStrictEqual(stored.compat, { supportsTemperature: false })
   assert.deepStrictEqual(stored.models[0].reasoningEfforts, { low: 'low', max: 'max' })
+})
+
+// Boots the plugin against stub DSH services, an isolated HOME and a fake Anthropic API.
+async function withPlugin({ loggedIn = true, stored, modelsResponse, env = {} }, run) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-oauth-test-'))
+  fs.mkdirSync(path.join(home, '.claude'))
+  fs.writeFileSync(path.join(home, '.claude', '.credentials.json'), JSON.stringify(loggedIn
+    ? { claudeAiOauth: { accessToken: 'test-access', refreshToken: 'test-refresh', expiresAt: Date.now() + 3600_000 } }
+    : {}))
+  await getClaudeCodeVersion() // cached before env changes such as an empty PATH
+  const overrides = { HOME: home, USERPROFILE: home, ...env }
+  const savedEnv = Object.fromEntries(Object.keys(overrides).map((key) => [key, process.env[key]]))
+  const savedFetch = globalThis.fetch
+  Object.assign(process.env, overrides)
+  let quotaProbes = 0
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('/v1/models')) return modelsResponse()
+    quotaProbes++
+    return new Response('{}')
+  }
+  const updates = []
+  const routes = new Map()
+  const disposers = []
+  const services = {
+    credentials: { set: async () => {} },
+    settings: {
+      describe: () => [{ ns: 'llm-pi-ai', value: { providers: stored ? { anthropic: stored } : {} } }],
+      update: async (ns, patch) => { updates.push(patch) },
+    },
+    webServer: { register: (route) => { routes.set(route.path, route.handler); return () => {} } },
+  }
+  const requestJson = async (url) => {
+    let body
+    const res = { setHeader() {}, writeHead() {}, end: (text) => { body = text } }
+    await routes.get(url.split('?')[0])({ url, method: 'GET', headers: { accept: 'application/json' } }, res)
+    return JSON.parse(body)
+  }
+  const dispose = () => {
+    for (const fn of disposers.splice(0)) if (typeof fn === 'function') fn()
+  }
+  const passFinished = async () => {
+    const deadline = Date.now() + 15000
+    while (!quotaProbes && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20))
+    assert.ok(quotaProbes, 'pass must finish')
+  }
+  try {
+    apply({ get: (key) => services[key], effect: (fn) => disposers.push(fn()) })
+    await run({ updates, requestJson, dispose, passFinished })
+  } finally {
+    dispose()
+    globalThis.fetch = savedFetch
+    for (const [key, value] of Object.entries(savedEnv)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+}
+
+const freePort = () => new Promise((resolve) => {
+  const server = http.createServer()
+  server.listen(0, '127.0.0.1', () => {
+    const { port } = server.address()
+    server.close(() => resolve(port))
+  })
+})
+
+// Status code of a callback request, or null when nothing listens on the port.
+const callbackStatus = (port, query) => new Promise((resolve) => {
+  http.get({ host: '127.0.0.1', port, path: '/callback?' + query, agent: false }, (res) => {
+    res.resume()
+    res.on('end', () => resolve(res.statusCode))
+  }).on('error', () => resolve(null))
+})
+
+const redirectPort = (authUrl) => Number(new URL(new URL(authUrl).searchParams.get('redirect_uri')).port)
+const LOGIN = '/api/anthropic-oauth/login?open=0'
+const modelsDown = () => new Response('unavailable', { status: 503 })
+
+test('failed model discovery keeps the models already stored', async () => {
+  const stored = { models: [{ id: 'claude-opus-5-6', name: 'Claude Opus 5.6' }] }
+  await withPlugin({ stored, modelsResponse: modelsDown }, async ({ updates, passFinished }) => {
+    await passFinished()
+    assert.deepStrictEqual(updates, [])
+  })
+})
+
+test('failed model discovery seeds the default models when none are stored', async () => {
+  await withPlugin({ modelsResponse: modelsDown }, async ({ updates, passFinished }) => {
+    await passFinished()
+    assert.strictEqual(updates.length, 1)
+    assert.ok(updates[0].providers.anthropic.models.length > 0)
+  })
+})
+
+test('login uses the configured redirect port and reports why it was denied', async () => {
+  const port = await freePort()
+  await withPlugin({ loggedIn: false, env: { CLAUDE_OAUTH_PORT: String(port) } }, async ({ requestJson }) => {
+    const { authUrl } = await requestJson(LOGIN)
+    assert.strictEqual(redirectPort(authUrl), port)
+    assert.strictEqual(await callbackStatus(port, 'error=access_denied'), 400)
+    const { lastLogin } = await requestJson('/api/anthropic-oauth/status')
+    assert.strictEqual(lastLogin.stage, 'denied')
+    assert.strictEqual(lastLogin.error, 'access_denied')
+  })
+})
+
+test('requesting the login link again extends the lifetime of the same attempt', async (t) => {
+  const port = await freePort()
+  await withPlugin({ loggedIn: false, env: { CLAUDE_OAUTH_PORT: String(port) } }, async ({ requestJson }) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() })
+    const first = await requestJson(LOGIN)
+    t.mock.timers.tick(4 * 60_000)
+    assert.strictEqual((await requestJson(LOGIN)).authUrl, first.authUrl)
+    t.mock.timers.tick(4 * 60_000)
+    assert.strictEqual(await callbackStatus(port, 'error=still_listening'), 400)
+    t.mock.timers.reset() // so that unloading clears the plugin's real timers
+  })
+})
+
+test('a failed login attempt does not expire the next one', async (t) => {
+  const port = await freePort()
+  await withPlugin({ loggedIn: false, env: { CLAUDE_OAUTH_PORT: String(port) } }, async ({ requestJson }) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() })
+    await requestJson(LOGIN)
+    await callbackStatus(port, 'error=access_denied')
+    t.mock.timers.tick(2 * 60_000)
+    const second = await requestJson(LOGIN)
+    t.mock.timers.tick(4 * 60_000)
+    assert.strictEqual((await requestJson(LOGIN)).authUrl, second.authUrl)
+    t.mock.timers.reset()
+  })
+})
+
+test('unloading the plugin releases the login port', async () => {
+  const port = await freePort()
+  await withPlugin({ loggedIn: false, env: { CLAUDE_OAUTH_PORT: String(port) } }, async ({ requestJson, dispose }) => {
+    await requestJson(LOGIN)
+    dispose()
+    assert.strictEqual(await callbackStatus(port, 'error=x'), null)
+  })
+})
+
+test('missing browser command is reported instead of crashing the host', async () => {
+  const port = await freePort()
+  await withPlugin({ loggedIn: false, env: { CLAUDE_OAUTH_PORT: String(port), PATH: '' } }, async ({ requestJson }) => {
+    assert.strictEqual((await requestJson('/api/anthropic-oauth/login')).opened, false)
+  })
 })
