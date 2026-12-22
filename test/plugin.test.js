@@ -105,6 +105,13 @@ test('models without adaptive thinking keep the DSH catalog capability', () => {
   }
 })
 
+test('image input is declared only for models that report it', () => {
+  const row = (capabilities) => toDshModel({ id: 'm', capabilities })
+  assert.deepStrictEqual(row({ image_input: supported(true) }).input, ['text', 'image'])
+  assert.ok(!('input' in row({ image_input: supported(false) })))
+  assert.ok(!('input' in row(undefined)))
+})
+
 test('model comparison ignores key order and empty schema defaults, but detects real changes', () => {
   const ours = [toDshModel(apiModel('m', { levels: ['low', 'max'], adaptive: true, disabled: true }))]
   const stored = [{
