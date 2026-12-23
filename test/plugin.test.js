@@ -181,11 +181,11 @@ test('unchanged model list is written to settings only once, without touching pr
 })
 
 // Boots the plugin against stub DSH services, an isolated HOME and a fake Anthropic API.
-async function withPlugin({ loggedIn = true, stored, modelsResponse, env = {} }, run) {
+async function withPlugin({ loggedIn = true, oauth = {}, credentials = { set: async () => {} }, stored, modelsResponse, env = {} }, run) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-oauth-test-'))
   fs.mkdirSync(path.join(home, '.claude'))
   fs.writeFileSync(path.join(home, '.claude', '.credentials.json'), JSON.stringify(loggedIn
-    ? { claudeAiOauth: { accessToken: 'test-access', refreshToken: 'test-refresh', expiresAt: Date.now() + 3600_000 } }
+    ? { claudeAiOauth: { accessToken: 'test-access', refreshToken: 'test-refresh', expiresAt: Date.now() + 3600_000, ...oauth } }
     : {}))
   await getClaudeCodeVersion() // cached before env changes such as an empty PATH
   const overrides = { HOME: home, USERPROFILE: home, ...env }
@@ -202,7 +202,7 @@ async function withPlugin({ loggedIn = true, stored, modelsResponse, env = {} },
   const routes = new Map()
   const disposers = []
   const services = {
-    credentials: { set: async () => {} },
+    credentials,
     settings: {
       describe: () => [{ ns: 'llm-pi-ai', value: { providers: stored ? { anthropic: stored } : {} } }],
       update: async (ns, patch) => { updates.push(patch) },
@@ -325,5 +325,43 @@ test('missing browser command is reported instead of crashing the host', async (
   const port = await freePort()
   await withPlugin({ loggedIn: false, env: { CLAUDE_OAUTH_PORT: String(port), PATH: '' } }, async ({ requestJson }) => {
     assert.strictEqual((await requestJson('/api/anthropic-oauth/login')).opened, false)
+  })
+})
+
+const oneModel = () => new Response(JSON.stringify({ data: [{ id: 'claude-opus-5-6' }] }))
+
+test('mirrored access token without refresh token is bridged until it expires', async () => {
+  await withPlugin({ oauth: { refreshToken: undefined }, modelsResponse: oneModel }, async ({ updates, requestJson, passFinished }) => {
+    await passFinished()
+    assert.strictEqual(updates.length, 1)
+    assert.strictEqual((await requestJson('/api/anthropic-oauth/status')).authenticated, true)
+  })
+})
+
+test('expired mirrored token reports that it is waiting for a new one', async () => {
+  const oauth = { refreshToken: undefined, expiresAt: Date.now() - 1000 }
+  await withPlugin({ oauth, modelsResponse: oneModel }, async ({ updates, requestJson }) => {
+    let status
+    const deadline = Date.now() + 5000
+    do {
+      await new Promise((r) => setTimeout(r, 20))
+      status = await requestJson('/api/anthropic-oauth/status')
+    } while (status.message === 'initializing' && Date.now() < deadline)
+    assert.strictEqual(status.authenticated, false)
+    assert.match(status.message, /expired.*no refresh token/i)
+    assert.deepStrictEqual(updates, [])
+  })
+})
+
+test('credentials are written only when the access token changes', async () => {
+  const values = new Map([['ANTHROPIC_OAUTH_TOKEN', 'test-access'], ['CLAUDE_CODE_OAUTH_TOKEN', 'old-access']])
+  const writes = []
+  const credentials = {
+    resolve: async (ref) => ({ value: values.get(ref) }),
+    set: async (ref, value) => { writes.push([ref, value]) },
+  }
+  await withPlugin({ credentials, modelsResponse: oneModel }, async ({ passFinished }) => {
+    await passFinished()
+    assert.deepStrictEqual(writes, [['CLAUDE_CODE_OAUTH_TOKEN', 'test-access']])
   })
 })
