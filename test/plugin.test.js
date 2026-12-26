@@ -5,6 +5,7 @@ import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
+import vm from 'node:vm'
 import { getClientId, getClaudeCodeVersion, claudeCodeHeaders, name, inject, escapeHtml, CLAUDE_SCOPE, apply, toDshModel, sameModels } from '../lib/index.js'
 
 test('plugin metadata', () => {
@@ -364,4 +365,29 @@ test('credentials are written only when the access token changes', async () => {
     await passFinished()
     assert.deepStrictEqual(writes, [['CLAUDE_CODE_OAUTH_TOKEN', 'test-access']])
   })
+})
+
+// DSH 0.4.0-alpha.2 renamed the `timer` service to `std:timer`; a plugin that injects a missing service never activates.
+test('host half does not require a DSH timer service', () => {
+  assert.deepStrictEqual(inject.filter((key) => key.includes('timer')), [])
+})
+
+test('client half registers its slots without a DSH timer service', () => {
+  let definition
+  const element = () => ({ style: {}, dataset: {}, setAttribute() {}, appendChild() {}, querySelectorAll: () => [], querySelector: () => null })
+  const document = { ...element(), head: element(), body: element(), documentElement: element(), createElement: element, getElementById: () => null, addEventListener() {} }
+  const window = { __ModuleLoader__: { load: (value) => { definition = value } }, document, addEventListener() {} }
+  class MutationObserver { observe() {} disconnect() {} }
+  const source = fs.readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  vm.runInNewContext(source, { window, document, MutationObserver, setTimeout() {}, setInterval() {}, clearInterval() {}, requestAnimationFrame() {} })
+  const client = definition.factory(() => ({ createElement: () => null }))
+  assert.deepStrictEqual([...client.inject], ['slots'])
+
+  const registered = []
+  client.apply({
+    get: () => undefined,
+    get timer() { throw new Error('timer is not injected') },
+    slots: { inject: (_name, register) => register(), register: ({ name }) => registered.push(name) },
+  })
+  assert.deepStrictEqual(registered, ['conversation.input.right', 'conversation.composer.dock', 'settings.section'])
 })
